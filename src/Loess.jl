@@ -215,9 +215,9 @@ function predict(model::LoessModel{T}, x::Number) where T
     y₁, dy₁ = model.predictions_and_gradients[[v₁]]
     y₂, dy₂ = model.predictions_and_gradients[[v₂]]
 
-    b_int = cubic_interpolation(v₁, y₁, dy₁, v₂, y₂, dy₂)
+    w₁, dw₁, w₂, dw₂ = cubic_interpolation_weights(x, v₁, v₂)
 
-    return evalpoly(x, b_int)
+    return w₁ * y₁ + dw₁ * dy₁ + w₂ * y₂ + dw₂ * dy₂
 end
 
 struct LoessPrediction{T}
@@ -336,9 +336,9 @@ function _hatmatrix_x(model::LoessModel{T}, x::Number) where T
         Lx = zeros(T, n)
         Lv₁ = model.hatmatrix_generator[[v₁]]
         Lv₂ = model.hatmatrix_generator[[v₂]]
+        w₁, dw₁, w₂, dw₂ = cubic_interpolation_weights(x, v₁, v₂)
         for j in 1:n
-            b_int = cubic_interpolation(v₁, Lv₁[1, j], Lv₁[2, j], v₂, Lv₂[1, j], Lv₂[2, j])
-            Lx[j] = evalpoly(x, b_int)
+            Lx[j] = w₁ * Lv₁[1, j] + dw₁ * Lv₁[2, j] + w₂ * Lv₂[1, j] + dw₂ * Lv₂[2, j]
         end
     end
     return Lx
@@ -359,9 +359,9 @@ Returns:
 tricubic(u) = (1 - u^3)^3
 
 """
-    cubic_interpolation(x₁, y₁, dy₁, x₂, y₂, dy₂)
+    cubic_interpolation_weights(x, x₁, x₂)
 
-Compute the coefficients of the cubic polynomial ``f`` for which
+Compute the weights `(w₁, dw₁, w₂, dw₂)` for which the cubic polynomial ``f`` with
 ```math
 \begin{aligned}
     y₁  &= f(x₁)  \\
@@ -370,21 +370,15 @@ Compute the coefficients of the cubic polynomial ``f`` for which
     dy₂ &= f'(x₂) \\
 \end{aligned}
 ```
+has the value `w₁ * y₁ + dw₁ * dy₁ + w₂ * y₂ + dw₂ * dy₂` at `x`.
+
+The weights only depend on differences between `x`, `x₁` and `x₂`, so they are also
+accurate when the distance between `x₁` and `x₂` is small compared to their size.
 """
-function cubic_interpolation(x₁, y₁, dy₁, x₂, y₂, dy₂)
-    Δx = x₁ - x₂
-    Δx³ = Δx^3
-    Δy = y₁ - y₂
-    num0 = -x₂ * (x₁ * Δx * (dy₂ * x₁ + dy₁ * x₂) + x₂ * (x₂ - 3 * x₁) * y₁) + x₁^2 * (x₁ - 3 * x₂) * y₂
-    num1 = dy₂ * x₁ * Δx * (x₁ + 2 * x₂) - x₂ * (dy₁ * (x₁ * x₂ + x₂^2 - 2 * x₁^2) + 6 * x₁ * Δy)
-    num2 = -(dy₁ * Δx * (x₁ + 2 * x₂)) + dy₂ * (x₁ * x₂ + x₂^2 - 2 * x₁^2) + 3 * (x₁ + x₂) * Δy
-    num3 = (dy₁ + dy₂) * Δx - 2 * Δy
-    return (
-        num0 / Δx³,
-        num1 / Δx³,
-        num2 / Δx³,
-        num3 / Δx³
-    )
+function cubic_interpolation_weights(x, x₁, x₂)
+    h = x₂ - x₁
+    t = (x - x₁) / h
+    return ((1 + 2t) * (1 - t)^2, h * t * (1 - t)^2, t^2 * (3 - 2t), -h * t^2 * (1 - t))
 end
 
 """

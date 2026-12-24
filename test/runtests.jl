@@ -131,3 +131,19 @@ end
     y = convert(Vector{Union{Nothing, Float64}}, x)
     @test_throws MethodError loess(x, y)
 end
+
+@testset "predictors far from zero" begin
+    rng = MersenneTwister(1)
+    # Multiples of 1/256, so that adding the offset is exact
+    x = rand(rng, 0:5120, 300) ./ 256
+    y = sin.(x) .+ 0.3 .* randn(rng, 300)
+    for span in (0.2, 0.75)
+        preds = predict(loess(x, y; span), x; interval = :confidence)
+        for offset in (2.0^11, 2.0^20)
+            shifted = predict(loess(x .+ offset, y; span), x .+ offset; interval = :confidence)
+            @test shifted.predictions ≈ preds.predictions rtol = 1e-8
+            @test shifted.lower ≈ preds.lower rtol = 1e-8
+            @test shifted.upper ≈ preds.upper rtol = 1e-8
+        end
+    end
+end
