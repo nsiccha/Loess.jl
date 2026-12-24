@@ -3,7 +3,7 @@ module Loess
 import Distances: euclidean
 import StatsAPI: fitted, modelmatrix, predict, residuals, response
 
-using Statistics, LinearAlgebra
+using Statistics, LinearAlgebra, SparseArrays
 using StatsFuns: tdistinvcdf
 
 export loess, fitted, modelmatrix, predict, residuals, response
@@ -18,11 +18,12 @@ struct LoessModel{T <: AbstractFloat}
     ys::Vector{T}
     # kd-tree vertexes mapped to prediction and gradient at each vertex
     predictions_and_gradients::Dict{Vector{T}, Vector{T}}
-    # kd-tree vertexes mapped to generating vectors for prediction (first row)
-    # and gradient (second row) at each vertex. The values values of the
-    # predictions_and_gradients field are the values of hatmatrix_generator
-    # multiplied by ys
-    hatmatrix_generator::Dict{Vector{T}, Matrix{T}}
+    # kd-tree vertexes mapped to generating vectors for prediction (first column)
+    # and gradient (second column) at each vertex. The values of the
+    # predictions_and_gradients field are the transposed hatmatrix_generator
+    # multiplied by ys. Only the observations in the span of a vertex have
+    # non-zero entries.
+    hatmatrix_generator::Dict{Vector{T}, SparseMatrixCSC{T, Int}}
     # The kd-tree
     kdtree::KDTree{T}
 end
@@ -73,7 +74,7 @@ function _loess(
     us = Array{T}(undef, q, 1 + degree * m)
     vs = Array{T}(undef, q)
     # The hat matrix and the derivative at the vertices of kdtree
-    F = Dict{Vector{T},Matrix{T}}()
+    F = Dict{Vector{T}, SparseMatrixCSC{T, Int}}()
 
 
     for vert in kdtree.verts
@@ -131,9 +132,13 @@ function _loess(
         Fact.U .*= view(us, :, 1) .* Sinv'
         # Finalize the pseudo inverse
         Ftmp = Fact.V * Fact.U'
-        FF = zeros(T, 2, n)
-        FF[:, view(perm, 1:q)] = view(Ftmp, 1:2, :)
-        F[vert] = FF
+        F[vert] = sparse(
+            repeat(view(perm, 1:q), 2),
+            repeat(1:2; inner = q),
+            vec(transpose(view(Ftmp, 1:2, :))),
+            n,
+            2,
+        )
 
         coefs = Ftmp * vs
 
@@ -249,20 +254,20 @@ When the prodictor takes values at the edges of the KD tree, the predictions
 are already computed and the function is simply a look-up. For other values
 of the preditor, a cubic spline approximation is used for the prediction.
 
-When confidence bounds are requested, a matrix of size ``n \times n`` is
-constructed where ``n`` is the length of the fitted data vector. Hence,
-this caluculation is only feasible when ``n`` is not too large. For details
-on the calculations, see the cited reference.
+When confidence bounds are requested, the hat matrix is used in factored form,
+so for a given `span` time and memory grow linearly with the length of the
+fitted data vector. For details on the calculations, see the cited reference.
+The bounds are `NaN` when the fit leaves no residual degrees of freedom.
 
 Reference: Cleveland, William S., and Eric Grosse. "Computational methods
 for local regression." Statistics and computing 1, no. 1 (1991): 47-62.
 """
 function predict(
-    model::LoessModel,
+    model::LoessModel{T},
     x::AbstractVecOrMat = modelmatrix(model);
     interval::Union{Symbol, Nothing}=nothing,
     level::Real=0.95
-)
+) where T
     if size(model.xs, 2) > 1
         throw(ArgumentError("multivariate blending not yet implemented"))
     end
@@ -286,20 +291,22 @@ function predict(
         return predictions
     else
         # see Cleveland and Grosse 1991 p.50.
-        L = hatmatrix(model)
-        L̄ = L - I
-        L̄L̄ = L̄' * L̄
-        δ₁ = tr(L̄L̄)
-        δ₂ = sum(abs2, L̄L̄)
-        ε̂ = L̄ * model.ys
-        s = sqrt(sum(abs2, ε̂) / δ₁)
+        C, G = hatmatrix_factors(model)
+        δ₁, δ₂ = _deltas(C, G)
+        ε̂ = fitted(model) - model.ys
+        s = sqrt(sum(abs2, ε̂) / abs(δ₁))
         ρ = δ₁^2 / δ₂
-        qt = tdistinvcdf(ρ, (1 + level) / 2)
-        sₓ = if model.xs === x
-            [s * norm(view(L, i, :)) for i in 1:length(x)]
-        else
-            [s * norm(_hatmatrix_x(model, _x)) for _x in x_v]
+        # Without residual degrees of freedom there is nothing to estimate the
+        # residual scale from, and δ₁ and δ₂ are only rounding error
+        if δ₁ <= length(model.ys) * sqrt(eps(T))
+            δ₁ = δ₂ = zero(T)
+            s = ρ = T(NaN)
         end
+        # tdistinvcdf does not return for NaN
+        qt = isnan(ρ) ? ρ : tdistinvcdf(ρ, (1 + level) / 2)
+        Cₓ = x_v == vec(model.xs) ? C : _interpolation_matrix(model, x_v)
+        # The squared norms of the rows of Cₓ * G'
+        sₓ = s .* sqrt.(max.(vec(sum((Cₓ * (G' * G)) .* Cₓ; dims = 2)), 0))
         lower = muladd(-qt, sₓ, predictions)
         upper = muladd(qt, sₓ, predictions)
         return LoessPrediction(predictions, lower, upper, sₓ, δ₁, δ₂, s, ρ)
@@ -310,38 +317,59 @@ fitted(model::LoessModel) = predict(model, modelmatrix(model))
 
 residuals(model::LoessModel) = response(model) .- fitted(model)
 
-function hatmatrix(model::LoessModel{T}) where T
-    n = length(model.ys)
-    L = zeros(T, n, n)
-    for (i, r) in enumerate(eachrow(model.xs))
-        z = only(r) # we still only support one predictor
-        L[i, :] = _hatmatrix_x(model, z)
-    end
-    return L
+"""
+    hatmatrix_factors(model::LoessModel)
+
+Return the sparse matrices `C` and `G` for which `C * G'` is the hat matrix of `model`.
+
+The columns of `G` generate the prediction and the gradient at each vertex of the
+kd-tree, and the rows of `C` hold the cubic interpolation between two vertices.
+See Cleveland and Grosse 1991 p. 54.
+"""
+function hatmatrix_factors(model::LoessModel)
+    G = reduce(hcat, [model.hatmatrix_generator[v] for v in model.kdtree.verts])
+    return _interpolation_matrix(model, vec(model.xs)), G
 end
 
-# Compute elements of the hat matrix of `model` at `x`.
-# See Cleveland and Grosse 1991 p. 54.
-function _hatmatrix_x(model::LoessModel{T}, x::Number) where T
-    n = length(model.ys)
+function hatmatrix(model::LoessModel)
+    C, G = hatmatrix_factors(model)
+    return Matrix(C * G')
+end
 
-    adjacent_verts = traverse(model.kdtree, (T(x),))
-
-    @assert(length(adjacent_verts) == 2)
-    v₁, v₂ = adjacent_verts[1], adjacent_verts[2]
-
-    if x == v₁ || x == v₂
-        Lx = model.hatmatrix_generator[[x]][1, :]
-    else
-        Lx = zeros(T, n)
-        Lv₁ = model.hatmatrix_generator[[v₁]]
-        Lv₂ = model.hatmatrix_generator[[v₂]]
-        w₁, dw₁, w₂, dw₂ = cubic_interpolation_weights(x, v₁, v₂)
-        for j in 1:n
-            Lx[j] = w₁ * Lv₁[1, j] + dw₁ * Lv₁[2, j] + w₂ * Lv₂[1, j] + dw₂ * Lv₂[2, j]
+# The weights of the prediction and the gradient at each vertex in the
+# prediction at each element of `x`, i.e. the cubic Hermite basis functions.
+function _interpolation_matrix(model::LoessModel{T}, x::AbstractVector) where T
+    column = Dict(only(v) => 2i - 1 for (i, v) in enumerate(model.kdtree.verts))
+    I, J, V = Int[], Int[], T[]
+    for (i, _z) in enumerate(x)
+        z = T(_z) # we still only support one predictor
+        v₁, v₂ = traverse(model.kdtree, (z,))
+        if z == v₁ || z == v₂
+            push!(I, i)
+            push!(J, z == v₁ ? column[v₁] : column[v₂])
+            push!(V, one(T))
+        else
+            append!(I, (i, i, i, i))
+            append!(J, (column[v₁], column[v₁] + 1, column[v₂], column[v₂] + 1))
+            append!(V, cubic_interpolation_weights(z, v₁, v₂))
         end
     end
-    return Lx
+    return sparse(I, J, V, length(x), 2 * length(column))
+end
+
+# Compute δ₁ = tr(M) and δ₂ = tr(M^2) for M = (L - I)' * (L - I) and L = C * G'
+# without constructing L. With W = [G C] and K = [C'C -I; -I 0], M = I + W * K * W',
+# so the traces only require the much smaller matrix K * W' * W.
+function _deltas(C, G)
+    n = size(C, 1)
+    A = C' * C
+    B = G' * G
+    H = G' * C
+    P = A * B - H'
+    Q = A * H - A
+    tr₁ = tr(P) - tr(H)
+    tr₂ = dot(sparse(P'), P) - 2 * dot(sparse(Q'), B) + dot(sparse(H'), H)
+    return n + tr₁, n + 2 * tr₁ + tr₂
 end
 
 """

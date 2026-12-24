@@ -1,6 +1,7 @@
 # These tests don't do much except ensure that the package loads,
 # and does something sensible if it does.
 using Loess
+using LinearAlgebra
 using Test
 using Random
 using Statistics
@@ -146,4 +147,48 @@ end
             @test shifted.upper ≈ preds.upper rtol = 1e-8
         end
     end
+end
+
+@testset "confidence bounds from the factored hat matrix" begin
+    rng = MersenneTwister(2)
+    n = 200
+    @testset "$name, span = $span, degree = $degree" for (name, x) in (
+            "random" => 10 .* rand(rng, n), "ties" => Float64.(rand(rng, 1:25, n))),
+        span in (0.1, 0.3, 0.75, 1.0), degree in (1, 2)
+
+        y = sin.(x) .+ 0.3 .* randn(rng, n)
+        model = loess(x, y; span, degree)
+        preds = predict(model; interval = :confidence)
+
+        # The definitions in Cleveland and Grosse 1991 p.50
+        L = Loess.hatmatrix(model)
+        @test L * y ≈ preds.predictions
+        M = (L - I)' * (L - I)
+        @test preds.δ₁ ≈ tr(M) rtol = 1e-10
+        @test preds.δ₂ ≈ sum(abs2, M) rtol = 1e-10
+        @test preds.sₓ ≈ preds.s .* norm.(eachrow(L)) rtol = 1e-10
+
+        # Other points than the fitted ones
+        z = sort(x)[[1, n ÷ 3, n]]
+        @test predict(model, z; interval = :confidence).sₓ ≈ preds.sₓ[indexin(z, x)]
+    end
+end
+
+@testset "memory of the confidence bounds is linear" begin
+    rng = MersenneTwister(3)
+    bytes = map((1_000, 1_000, 8_000)) do n
+        x = 10 .* rand(rng, n)
+        model = loess(x, sin.(x) .+ randn(rng, n))
+        @allocated predict(model; interval = :confidence)
+    end
+    # A dense hat matrix of 8,000 points takes 512 MB
+    @test bytes[3] < 12 * bytes[2]
+    @test bytes[3] < 100 * 2^20
+end
+
+@testset "no residual degrees of freedom" begin
+    preds = predict(loess([1.0, 2.0, 3.0, 4.0], [1.0, 3.0, 2.0, 4.0]); interval = :confidence)
+    @test preds.predictions ≈ [1.0, 3.0, 2.0, 4.0]
+    @test all(isnan, preds.lower)
+    @test all(isnan, preds.upper)
 end
