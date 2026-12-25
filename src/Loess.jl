@@ -252,17 +252,18 @@ of the preditor, a cubic spline approximation is used for the prediction.
 When confidence bounds are requested, a matrix of size ``n \times n`` is
 constructed where ``n`` is the length of the fitted data vector. Hence,
 this caluculation is only feasible when ``n`` is not too large. For details
-on the calculations, see the cited reference.
+on the calculations, see the cited reference. The bounds are `NaN` when the
+fit leaves no residual degrees of freedom, e.g. when it interpolates the data.
 
 Reference: Cleveland, William S., and Eric Grosse. "Computational methods
 for local regression." Statistics and computing 1, no. 1 (1991): 47-62.
 """
 function predict(
-    model::LoessModel,
+    model::LoessModel{T},
     x::AbstractVecOrMat = modelmatrix(model);
     interval::Union{Symbol, Nothing}=nothing,
     level::Real=0.95
-)
+) where T
     if size(model.xs, 2) > 1
         throw(ArgumentError("multivariate blending not yet implemented"))
     end
@@ -292,9 +293,16 @@ function predict(
         δ₁ = tr(L̄L̄)
         δ₂ = sum(abs2, L̄L̄)
         ε̂ = L̄ * model.ys
-        s = sqrt(sum(abs2, ε̂) / δ₁)
-        ρ = δ₁^2 / δ₂
-        qt = tdistinvcdf(ρ, (1 + level) / 2)
+        if δ₁ > length(model.ys) * sqrt(eps(T))
+            s = sqrt(sum(abs2, ε̂) / δ₁)
+            ρ = δ₁^2 / δ₂
+            qt = tdistinvcdf(ρ, (1 + level) / 2)
+        else
+            # Without residual degrees of freedom, δ₁ and δ₂ are only rounding error
+            # and there is nothing to estimate the residual scale from
+            δ₁ = δ₂ = zero(T)
+            s = ρ = qt = T(NaN)
+        end
         sₓ = if model.xs === x
             [s * norm(view(L, i, :)) for i in 1:length(x)]
         else

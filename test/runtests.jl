@@ -147,3 +147,17 @@ end
         end
     end
 end
+
+@testset "no residual degrees of freedom" begin
+    # With the default span and degree, up to six observations are interpolated
+    y = [1.0, 3.0, 2.0, 4.0, 2.5, 5.0, 3.5]
+    @testset "n = $n" for n in 1:6
+        preds = predict(loess(collect(1.0:n), y[1:n]); interval = :confidence)
+        @test preds.predictions ≈ y[1:n]
+        @test preds.δ₁ == preds.δ₂ == 0
+        @test all(isnan, [preds.lower; preds.upper; preds.sₓ; preds.s; preds.ρ])
+    end
+    preds = predict(loess(collect(1.0:7), y); interval = :confidence)
+    @test preds.δ₁ ≈ 0.7239112659483197
+    @test all(isfinite, [preds.lower; preds.upper])
+end
