@@ -98,8 +98,8 @@ end
         preds = predict(ft, 5:25; interval = :confidence)
         # The calcalations of the δs in code of Cleveland and Grosse are
         # based on a statistical approximation, see section 4 of their 1991
-        # paper. We use the exact but expensive definition so the values
-        # are slightly different
+        # paper. We use the exact definition so the values are slightly
+        # different
         @test preds.s ≈ 15.29496 rtol = 1e-3
         @test preds.ρ ≈ 44.6179 rtol = 5e-3
 
@@ -149,7 +149,21 @@ end
     end
 end
 
-@testset "confidence bounds from the factored hat matrix" begin
+@testset "no residual degrees of freedom" begin
+    # With the default span and degree, up to six observations are interpolated
+    y = [1.0, 3.0, 2.0, 4.0, 2.5, 5.0, 3.5]
+    @testset "n = $n" for n in 1:6
+        preds = predict(loess(collect(1.0:n), y[1:n]); interval = :confidence)
+        @test preds.predictions ≈ y[1:n]
+        @test preds.δ₁ == preds.δ₂ == 0
+        @test all(isnan, [preds.lower; preds.upper; preds.sₓ; preds.s; preds.ρ])
+    end
+    preds = predict(loess(collect(1.0:7), y); interval = :confidence)
+    @test preds.δ₁ ≈ 0.7239112659483197
+    @test all(isfinite, [preds.lower; preds.upper])
+end
+
+@testset "confidence bounds agree with the hat matrix" begin
     rng = MersenneTwister(2)
     n = 200
     @testset "$name, span = $span, degree = $degree" for (name, x) in (
@@ -166,11 +180,13 @@ end
         M = (L - I)' * (L - I)
         @test preds.δ₁ ≈ tr(M) rtol = 1e-10
         @test preds.δ₂ ≈ sum(abs2, M) rtol = 1e-10
+        @test preds.s ≈ norm(L * y - y) / sqrt(tr(M)) rtol = 1e-10
         @test preds.sₓ ≈ preds.s .* norm.(eachrow(L)) rtol = 1e-10
 
-        # Other points than the fitted ones
-        z = sort(x)[[1, n ÷ 3, n]]
-        @test predict(model, z; interval = :confidence).sₓ ≈ preds.sₓ[indexin(z, x)]
+        # Other points than the observations, the extremes included
+        z = [extrema(x)...; range(extrema(x)...; length = 37)]
+        rows = [norm(Loess._hatmatrix_x(model, _z)) for _z in z]
+        @test predict(model, z; interval = :confidence).sₓ ≈ preds.s .* rows rtol = 1e-10
     end
 end
 
@@ -181,14 +197,7 @@ end
         model = loess(x, sin.(x) .+ randn(rng, n))
         @allocated predict(model; interval = :confidence)
     end
-    # A dense hat matrix of 8,000 points takes 512 MB
+    # A dense hat matrix of 8,000 observations takes 512 MB
     @test bytes[3] < 12 * bytes[2]
-    @test bytes[3] < 100 * 2^20
-end
-
-@testset "no residual degrees of freedom" begin
-    preds = predict(loess([1.0, 2.0, 3.0, 4.0], [1.0, 3.0, 2.0, 4.0]); interval = :confidence)
-    @test preds.predictions ≈ [1.0, 3.0, 2.0, 4.0]
-    @test all(isnan, preds.lower)
-    @test all(isnan, preds.upper)
+    @test bytes[3] < 50 * 2^20
 end
