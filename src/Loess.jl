@@ -249,11 +249,11 @@ When the prodictor takes values at the edges of the KD tree, the predictions
 are already computed and the function is simply a look-up. For other values
 of the preditor, a cubic spline approximation is used for the prediction.
 
-When confidence bounds are requested, a matrix of size ``n \times n`` is
-constructed where ``n`` is the length of the fitted data vector. Hence,
-this caluculation is only feasible when ``n`` is not too large. For details
-on the calculations, see the cited reference. The bounds are `NaN` when the
-fit leaves no residual degrees of freedom, e.g. when it interpolates the data.
+The confidence bounds are computed without constructing the ``n \times n`` hat
+matrix, where ``n`` is the length of the fitted data vector. For a given `span`,
+time and memory grow linearly with ``n``. For details on the calculations, see
+the cited reference. The bounds are `NaN` when the fit leaves no residual degrees
+of freedom, e.g. when it interpolates the data.
 
 Reference: Cleveland, William S., and Eric Grosse. "Computational methods
 for local regression." Statistics and computing 1, no. 1 (1991): 47-62.
@@ -287,12 +287,8 @@ function predict(
         return predictions
     else
         # see Cleveland and Grosse 1991 p.50.
-        L = hatmatrix(model)
-        L̄ = L - I
-        L̄L̄ = L̄' * L̄
-        δ₁ = tr(L̄L̄)
-        δ₂ = sum(abs2, L̄L̄)
-        ε̂ = L̄ * model.ys
+        δ₁, δ₂, norms = _hatmatrix_statistics(model, x_v)
+        ε̂ = model.xs === x ? predictions - model.ys : residuals(model)
         if δ₁ > length(model.ys) * sqrt(eps(T))
             s = sqrt(sum(abs2, ε̂) / δ₁)
             ρ = δ₁^2 / δ₂
@@ -303,11 +299,7 @@ function predict(
             δ₁ = δ₂ = zero(T)
             s = ρ = qt = T(NaN)
         end
-        sₓ = if model.xs === x
-            [s * norm(view(L, i, :)) for i in 1:length(x)]
-        else
-            [s * norm(_hatmatrix_x(model, _x)) for _x in x_v]
-        end
+        sₓ = s .* norms
         lower = muladd(-qt, sₓ, predictions)
         upper = muladd(qt, sₓ, predictions)
         return LoessPrediction(predictions, lower, upper, sₓ, δ₁, δ₂, s, ρ)
@@ -350,6 +342,72 @@ function _hatmatrix_x(model::LoessModel{T}, x::Number) where T
         end
     end
     return Lx
+end
+
+# Compute δ₁ = tr((I - L)'(I - L)), δ₂ = tr(((I - L)'(I - L))^2) and the norms of the rows
+# of the hat matrix at the elements of `x` without constructing the hat matrix `L`.
+#
+# At any point, the row of the hat matrix is a combination of the generating vectors at the
+# two adjacent vertices, see Cleveland and Grosse 1991 p. 54. Hence, L = C * F where F stacks
+# the generating vectors of all vertices and each row of C holds the weights at one
+# observation, of which at most four are non-zero. The size of A = C'C, B = FF' and H = FC
+# is twice the number of vertices, which depends on `span` and `cell` but not on the number
+# of observations, and
+#
+#   δ₁ = n - 2tr(H) + tr(AB)
+#   δ₂ = 2δ₁ - n + 2tr(AB) + 2tr(H^2) - 4tr(AHB) + tr((AB)^2)
+#
+# while the squared norm of the row with the weights c is c'Bc.
+function _hatmatrix_statistics(model::LoessModel{T}, x::AbstractVector) where T
+    n = length(model.ys)
+    verts = [only(v) for v in model.kdtree.verts] # we still only support one predictor
+    p = 2 * length(verts)
+    # The first of the two rows of F for each vertex
+    row = Dict(v => 2i - 1 for (i, v) in enumerate(verts))
+    F = Matrix{T}(undef, p, n)
+    for v in verts
+        F[row[v]:(row[v] + 1), :] = model.hatmatrix_generator[[v]]
+    end
+
+    A = zeros(T, p, p)
+    H = zeros(T, p, p)
+    for (i, z) in enumerate(model.xs)
+        js, ws = _vertex_weights(model, row, z)
+        for (j, w) in zip(js, ws)
+            iszero(w) && continue
+            for (k, u) in zip(js, ws)
+                A[k, j] += u * w
+            end
+            @views H[:, j] .+= w .* F[:, i]
+        end
+    end
+    B = F * F'
+
+    AB = A * B
+    HB = H * B
+    δ₁ = n - 2 * tr(H) + tr(AB)
+    δ₂ = 2 * δ₁ - n + 2 * tr(AB) + 2 * dot(H', H) - 4 * dot(A, HB) + dot(AB', AB)
+
+    norms = map(x) do z
+        js, ws = _vertex_weights(model, row, z)
+        sqrt(max(sum(w * u * B[k, j] for (j, w) in zip(js, ws), (k, u) in zip(js, ws)), zero(T)))
+    end
+
+    return δ₁, δ₂, norms
+end
+
+# The rows of the generating vectors of the vertices adjacent to `x`, and their weights
+function _vertex_weights(model::LoessModel{T}, row, x::Number) where T
+    z = T(x)
+    v₁, v₂ = traverse(model.kdtree, (z,))
+    ws = if z == v₁
+        (one(T), zero(T), zero(T), zero(T))
+    elseif z == v₂
+        (zero(T), zero(T), one(T), zero(T))
+    else
+        cubic_interpolation_weights(z, v₁, v₂)
+    end
+    return (row[v₁], row[v₁] + 1, row[v₂], row[v₂] + 1), ws
 end
 
 """
