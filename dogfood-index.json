@@ -1,0 +1,106 @@
+{
+  "schema": 1,
+  "problems": [
+    {
+      "id": "shifted-predictors",
+      "title": "Keep interpolation accurate far from zero",
+      "summary": "Adding a large constant to a predictor could change the fit. Local coordinates keep the predicted values and bounds stable.",
+      "role": "fix",
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "c4eef21004e536d2c0ec0b010106cddf7d0fee7e"
+        ],
+        "commits": []
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "53796adfcc467d532f2b7df8e90dbf3a1ac353c5",
+          "tests": [
+            "predictors far from zero"
+          ],
+          "result": "passed",
+          "detail": "Predictions and both bounds agreed after shifts by 2¹¹ and 2²⁰."
+        }
+      ]
+    },
+    {
+      "id": "no-residual-df",
+      "title": "Return undefined bounds for an interpolating fit",
+      "summary": "An interpolating fit leaves no residual degrees of freedom to estimate the noise. Keep its prediction and report NaN for the confidence bounds.",
+      "role": "fix",
+      "upstream_refs": [],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "f0ea7149744d4cabc9a64658d491a8b13d8c0ca0"
+        ],
+        "commits": []
+      },
+      "depends_on": [],
+      "requires": [],
+      "validation": [
+        {
+          "base": "53796adfcc467d532f2b7df8e90dbf3a1ac353c5",
+          "tests": [
+            "no residual degrees of freedom"
+          ],
+          "result": "passed",
+          "detail": "The tests passed for small samples including exact interpolation."
+        }
+      ]
+    },
+    {
+      "id": "confidence-memory",
+      "title": "Compute confidence bounds without a dense hat matrix",
+      "summary": "A dense matrix needs space proportional to the square of the number of observations. The replacement computes the required quantities without storing that matrix or changing the fitted model.",
+      "role": "fix",
+      "upstream_refs": [
+        {
+          "url": "https://github.com/JuliaStats/Loess.jl/pull/104",
+          "relation": "related"
+        }
+      ],
+      "draft": null,
+      "fix": {
+        "originals": [
+          "cff3dd8952dd76de22e44449bd075457d96606a5",
+          "a939169a13bf69e5f41e42d9fb3639b5c8d273e9",
+          "53796adfcc467d532f2b7df8e90dbf3a1ac353c5"
+        ],
+        "commits": [],
+        "why_together": "The first implementation is historical. The second commit replaces it and the merge selects exactly the second tree. Apply the second implementation on top of the two prerequisites."
+      },
+      "depends_on": [
+        "shifted-predictors",
+        "no-residual-df"
+      ],
+      "requires": [],
+      "validation": [
+        {
+          "base": "53796adfcc467d532f2b7df8e90dbf3a1ac353c5",
+          "tests": [
+            "confidence bounds agree with the hat matrix",
+            "memory of the confidence bounds is linear"
+          ],
+          "result": "passed",
+          "detail": "The dense reference comparisons passed, including ties. An eightfold increase in observations used less than twelve times the memory and stayed below 50 MiB."
+        }
+      ]
+    }
+  ],
+  "prepared_at": "2026-12-26T19:19:45Z",
+  "line": {
+    "repo": "nsiccha/Loess.jl",
+    "ref": "dogfood",
+    "sha": "53796adfcc467d532f2b7df8e90dbf3a1ac353c5"
+  },
+  "upstream": {
+    "repo": "JuliaStats/Loess.jl",
+    "ref": "master",
+    "sha": "896ce9c6a35331572ba0404d3f1ebe3c34729d27"
+  }
+}
